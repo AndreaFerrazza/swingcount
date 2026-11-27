@@ -1,3 +1,5 @@
+<img src="icon.png" width="128" align="right" alt="Swing Count">
+
 # Swing Count
 
 Conta il tempo della musica che suona sul Mac per allenarsi nel ballo swing:

@@ -953,6 +953,11 @@ class App:
         r = self.root = tk.Tk()
         r.title("Swing Count")
         r.configure(bg=self.BG)
+        try:                    # paperella in frack: icona della finestra e, su macOS, del Dock
+            self._icon = tk.PhotoImage(file=os.path.join(HERE, "icon.png"))
+            r.iconphoto(True, self._icon)
+        except Exception:
+            pass
         r.geometry("940x740")
         r.minsize(640, 580)
 
