@@ -1,0 +1,18 @@
+# ambiente Python e cache
+.venv/
+__pycache__/
+*.pyc
+
+# dati personali creati dall'app: non vanno mai nel repository
+# - preferenze.json contiene la chiave GetSongBPM
+# - storico.db contiene i brani ascoltati
+# - registro.txt contiene il registro degli ascolti
+preferenze.json
+storico.db
+*.db
+registro.txt
+
+# macOS / editor
+.DS_Store
+.claude/
+*.scpt
