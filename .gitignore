@@ -12,6 +12,9 @@ storico.db
 *.db
 registro.txt
 
+# brani di prova per i test: protetti da copyright, restano solo in locale
+campioni/
+
 # macOS / editor
 .DS_Store
 .claude/

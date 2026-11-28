@@ -284,6 +284,7 @@ class Tracker:
         # debole = GetSongBPM o campo BPM di Musica (decide solo tra doppio e metà).
         self.hint = None
         self.next_hint = None    # quello da usare al prossimo nuovo brano (lo imposta la UI)
+        self.follow = False      # Apple Music sa quale brano suona: decide lui i cambi brano
         self.reset()
 
     def _log(self, msg):
@@ -312,6 +313,8 @@ class Tracker:
         self.out_n = 0
         self.hint_tries = 0
         self.from_hint = False   # tempo fissato grazie allo storico
+        self.user_set = False    # tempo deciso da te con ÷2/×2: non si ricomincia da solo
+        self.tri_votes = 0       # conferme di fila per attivare/togliere la correzione terzine
         self.base = None        # periodo misurato (s)
         self.user_factor = 1.0  # ×2 / ÷2 manuali
         self.auto_factor = 1.0  # raddoppio automatico per lo swing veloce
@@ -387,6 +390,21 @@ class Tracker:
             sel = [x for x in h if abs(x[0] / x0 - 1) < 0.03]
             self._lock(float(np.median([x[0] for x in sel])), sel)
 
+    def user_scale(self, f):
+        """÷2 (f=2) o ×2 (f=0.5) premuto da te: il tempo giusto è quello mostrato ×/÷ 2.
+        Se il tempo non era ancora fissato lo fisso subito lì, invece di sommare la tua correzione
+        a una stima che sta ancora cambiando."""
+        if self.period is None or not (30 <= 60 / (self.period * f) <= MAX_BPM):
+            return
+        if self.song_lock:
+            self.user_factor *= f
+        else:
+            self.base, self.auto_factor, self.user_factor = self.period * f, 1.0, 1.0
+            self.song_lock, self.lock_age, self.fit_ref, self.change, self.out_n = True, 0, None, 0, 0
+            self.from_hint = False
+        self.user_set = True
+        self._log(f"tempo deciso da te: {60 / self.period:.1f} BPM")
+
     def _try_hint(self, sig, ts, fr):
         """Brano già conosciuto: cerco una griglia al tempo salvato (o a un suo livello: metà,
         doppio, terzina) e, se c'è, fisso subito il tempo senza la solita ricerca."""
@@ -404,6 +422,7 @@ class Tracker:
                 self.anchor = g[1]
                 self.song_lock, self.lock_age, self.fit_ref, self.change = True, 0, None, 0
                 self.from_hint = True
+                self.user_set = len(self.hint) > 2 and self.hint[2]
                 self._log(f"brano conosciuto: tempo dallo storico {self.hint[0]:.1f} BPM "
                           f"(griglia misurata ×{m:g}, dopo {self.hint_tries} analisi)")
                 return True
@@ -451,6 +470,10 @@ class Tracker:
         fit = grid_fit(ts, sig, self.anchor, self.base * min(1.0, self.auto_factor), ts[-1] - 5, ts[-1] - 0.1)
         if fit is None:
             return
+        if self.user_set or self.follow:
+            # tempo deciso da te, o Apple Music garantisce che è lo stesso brano: anche se la
+            # griglia combacia poco (rubato, ballata) non si ricomincia da zero
+            return
         if self.lock_age <= 16:                    # i primi 4 s: impara quanto "combacia" questo brano
             self.fit_ref = fit if self.fit_ref is None else 0.8 * self.fit_ref + 0.2 * fit
             return
@@ -482,12 +505,15 @@ class Tracker:
         if self.song_lock and self.lock_age > 16:
             # fase già assestata: uno scarto grande isolato è un battito "sbagliato" (rullante,
             # controtempo, accordo swingato). Lo accetto solo se insiste per ~2 s.
-            if abs(err) > 0.12 * P:
+            if abs(err) > 0.18 * P:
                 self.out_n += 1
                 if self.out_n < 8:
                     return
                 self._log(f"fase spostata di {err * 1000:+.0f} ms (insisteva)")
             self.out_n = 0
+            # uno scarto che insiste nello stesso verso vuol dire che la griglia va un po' troppo
+            # piano o troppo forte (le orchestre dal vivo accelerano): correggo anche il passo
+            self.base = min(max(self.base + 0.02 * err * m / P, 0.97 * m), 1.03 * m)
         self.anchor = pred + 0.22 * err
 
     def set_grid(self, p, tb, conf):
@@ -512,21 +538,36 @@ class Tracker:
         # un punto ogni tre è vuoto, abbiamo agganciato la terzina (forte·vuoto·medio → ×3)
         # o due terzi di battito (forte·medio·vuoto → ×1,5).
         if self.auto_factor != 0.5:
-            acc = fold(ts, env, self.anchor, P0, 3, t0, t1)
+            acc = fold(ts, env, self.anchor, P0, 3, ts[-1] - 10, t1)
             if acc.max() > 0:
-                if self.auto_factor == 1.0 and acc.min() < 0.35 * acc.max():
-                    j, e = int(np.argmax(acc)), int(np.argmin(acc))
-                    f = 3.0 if e == (j + 1) % 3 else 1.5
-                    if 60 / (P0 * f) >= MIN_BPM:
+                # ballata in 12/8: le tre terzine sono tutte suonate, ma una su tre (il battito,
+                # con basso e accento) è sempre più forte. In un vero 4/4 veloce, raggruppando a tre,
+                # gli accenti della battuta si mescolano e nessuna posizione domina.
+                jm = int(np.argmax(acc))
+                empty = acc.min() < 0.35 * acc.max()
+                accent = (not empty and 60 / (P0 * 3) >= MIN_BPM
+                          and acc[jm] > 1.5 * (acc.sum() - acc[jm]) / 2)
+                # serve la stessa conclusione per 3 analisi di fila, sennò oscilla
+                if self.auto_factor == 1.0 and (empty or accent):
+                    self.tri_votes += 1
+                    j, e = jm, int(np.argmin(acc))
+                    f = 3.0 if accent or e == (j + 1) % 3 else 1.5
+                    if self.tri_votes >= 3 and 60 / (P0 * f) >= MIN_BPM:
                         self.anchor += j * P0
                         self.auto_factor = f
+                        self.tri_votes = 0
                         self._log(f"terzine: tempo ÷{f:g}")
                         return
-                elif self.auto_factor != 1.0 and acc.min() > 0.55 * acc.max():
-                    self.auto_factor = 1.0
-                    self._log("tolgo la correzione terzine")
-            if self.auto_factor != 1.0:
-                return
+                elif self.auto_factor != 1.0 and acc.min() > 0.55 * acc.max() and not accent:
+                    self.tri_votes += 1
+                    if self.tri_votes >= 3:
+                        self.auto_factor = 1.0
+                        self.tri_votes = 0
+                        self._log("tolgo la correzione terzine")
+                else:
+                    self.tri_votes = 0
+            if self.auto_factor != 1.0 or self.tri_votes > 0:
+                return              # terzine in valutazione: il raddoppio aspetta
         r = half_ratio(ts, env, self.anchor, P0, t0, t1)
         if r is None:
             return
@@ -1070,6 +1111,7 @@ class App:
             self.watcher = None
             self.track_key, self.song_row, self.hint_src, self.paused = None, None, "", False
             self.tr.next_hint = None
+            self.tr.follow = False
             self.draw()
 
     def _music_state(self, st):
@@ -1086,6 +1128,7 @@ class App:
             if self.track_key is not None or self.paused:
                 self.track_key, self.song_row, self.hint_src, self.paused = None, None, "", False
                 self.track_info = None
+                self.tr.follow = False
                 self.tr.next_hint = None
                 self.draw()
             return
@@ -1116,7 +1159,8 @@ class App:
             return
         row = self.song_row = self.storico.played(st)
         if row.get("bpm"):
-            hint, self.hint_src = (row["bpm"], True), f"dallo storico · {row['ascolti']}° ascolto"
+            hint = (row["bpm"], True, row.get("fonte") == "tuo")
+            self.hint_src = f"dallo storico · {row['ascolti']}° ascolto"
         elif st.get("bpm"):
             hint, self.hint_src = (st["bpm"], False), f"BPM in Musica: {st['bpm']:.0f}"
         elif row.get("bpm_servizio"):
@@ -1124,6 +1168,7 @@ class App:
         else:
             hint, self.hint_src = None, ""
         log(f"♪ {st['titolo']} — {st['artista']} ({why}); suggerimento: {self.hint_src or 'nessuno'}")
+        self.tr.follow = True           # da qui i cambi brano li decide Apple Music
         self._request_reset(why, hint)
         key = self.prefs.get("getsongbpm_key")
         if key and not row.get("servizio_ok"):
@@ -1281,6 +1326,7 @@ class App:
         self.tr.locked = self.lock.get()
         self.tr.reset_req = False
         self.tr.hint = self.tr.next_hint       # brano che sta già suonando in Apple Music
+        self.tr.follow = False                 # torna True se Apple Music sta suonando qualcosa
         self.tr.log = True
         self.seen_song, self.seen_lock = self.tr.song_id, False
         log(f"===== ascolto «{name}» con {self.eng.get()} — limite metà tempo {self.tr.pref_max:.0f} BPM")
@@ -1491,12 +1537,19 @@ class App:
         if not self.tr.base or not self.tr.period:
             return
         shown = 60 / self.tr.period
-        self.tr.user_factor *= f
+        # impara il limite solo da una correzione "pulita": tempo già fissato dall'analisi
+        # (non mentre cerca) e davvero veloce. Un ÷2 su una ballata non deve cambiare gli altri brani.
+        learn = self.tr.song_lock and not self.tr.user_set and not self.tr.from_hint
+        if self.file_beats is None:
+            self.tr.user_scale(f)
+        else:
+            self.tr.user_factor *= f
         if self.engine and self.file_beats is None:
-            if f == 2:      # il tempo giusto è la metà: d'ora in poi, sopra ~shown preferisci la metà
-                new = max(100.0, min(self.tr.pref_max, shown * 0.9))
-            else:           # il tempo giusto è il doppio: alza il limite sopra quel tempo
-                new = min(float(MAX_BPM), max(self.tr.pref_max, shown * 2 * 1.08))
+            new = self.tr.pref_max
+            if learn and f == 2 and shown >= 150:   # sopra ~shown preferisci la metà
+                new = max(140.0, min(self.tr.pref_max, shown * 0.9))
+            elif f == 0.5 and shown * 2 > self.tr.pref_max:   # il doppio era giusto: alza il limite
+                new = min(float(MAX_BPM), shown * 2 * 1.08)
             if round(new) != round(self.tr.pref_max):
                 self.tr.pref_max = new
                 self.prefs["max_bpm"] = round(new)
