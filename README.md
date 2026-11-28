@@ -72,8 +72,12 @@ il permesso per il microfono: concedilo al Terminale.
 - **1 · 2 / 6 tempi / 8 tempi**: il tipo di conteggio. Con *8 tempi* l'app sa dov'è l'1 della
   battuta ma non quale delle due battute apre la frase: premi **Questo è l'1** (tasto `1`) sul
   battito giusto.
-- **Base**: *Batteria swing* (ride, spazzola e charleston sul 2 e sul 4, cassa leggera con accento
-  sull'1), *Click* (metronomo), oppure *Nessuna*. Regola il volume con **Volume**.
+- **Base**: *Batteria swing* (ride, spazzola e charleston sul 2 e sul 4, cassa leggera e uguale
+  su tutti i battiti), *Batteria + voce*, *Voce* (una voce che conta *"one, two…"* seguendo il
+  conteggio scelto: fino a *eight* con 8 tempi), *Click* (metronomo), oppure *Nessuna*. Come nello
+  swing vero, **l'accento è sui pari** (2, 4, 6, 8): la voce li dice più forte e il click li suona
+  più acuti. Regola il volume con **Volume**. La voce è quella inglese di macOS e si prepara da
+  sola in pochi secondi all'avvio.
 - **Uscita base**: dove suona la base. Scegli le **casse** o le **cuffie**, non BlackHole né
   l'uscita multipla, altrimenti l'app sentirebbe anche la sua stessa base. L'app la propone già
   così. Se ascolti col microfono, usa le cuffie per lo stesso motivo.

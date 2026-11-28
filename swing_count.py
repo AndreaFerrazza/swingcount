@@ -15,6 +15,9 @@ Avvio:  python swing_count.py
 import math
 import os
 import queue
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -782,6 +785,43 @@ def make_kit():
             "click_hi": click_hi.astype(np.float32), "click_lo": click_lo.astype(np.float32)}
 
 
+VOICE_WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+VOICE_CACHE = {}        # riempito all'avvio da un thread (make_voice); vuoto = voce non ancora pronta
+
+
+def make_voice(voice="Samantha", rate=240):
+    """Le parole "one"…"eight" dette dalla sintesi vocale di macOS (`say`), senza silenzio iniziale,
+    così la parola parte esattamente sul battito. Ritorna {} se `say` non c'è o fallisce."""
+    import soundfile as sf
+    tmp = tempfile.mkdtemp(prefix="swingcount-voce-")
+    procs = {}
+    try:
+        for w in VOICE_WORDS:            # in parallelo: ognuna richiede circa un secondo
+            f = os.path.join(tmp, w + ".wav")
+            cmd = ["say", "-r", str(rate), "-o", f, "--file-format=WAVE", f"--data-format=LEI16@{OUT_SR}", w]
+            procs[w] = (f, subprocess.Popen(cmd[:1] + ["-v", voice] + cmd[1:],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        out = {}
+        for w, (f, p) in procs.items():
+            if p.wait(timeout=20) != 0 or not os.path.exists(f):     # voce mancante: quella di sistema
+                subprocess.run(["say", "-r", str(rate), "-o", f, "--file-format=WAVE",
+                                f"--data-format=LEI16@{OUT_SR}", w], timeout=20, capture_output=True)
+            x, sr = sf.read(f, dtype="float32")
+            if x.ndim > 1:
+                x = x.mean(axis=1)
+            on = np.flatnonzero(np.abs(x) > 0.01 * np.abs(x).max())
+            if sr != OUT_SR or not len(on):
+                continue
+            x = x[max(0, on[0] - int(0.005 * sr)):on[-1] + int(0.02 * sr)]
+            out[w] = (x / np.abs(x).max() * 0.8).astype(np.float32)
+        return out
+    except Exception as e:                       # pragma: no cover
+        log(f"voce non disponibile: {e}")
+        return {}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def output_devices():
     import sounddevice as sd
     return [(i, d["name"]) for i, d in enumerate(sd.query_devices()) if d["max_output_channels"] > 0]
@@ -880,6 +920,7 @@ class AudioOut:
         self.lock = threading.Lock()
         self.stamp = (0, time.perf_counter())
         self.kit = make_kit()
+        self.voice = VOICE_CACHE
         self.stream = sd.OutputStream(device=device, samplerate=OUT_SR, channels=2, dtype="float32",
                                       blocksize=256, callback=self._cb)
         self.stream.start()
@@ -917,13 +958,33 @@ class AudioOut:
         with self.lock:
             self.events.append([self.kit[name] * gain, delay, 0])
 
+    def say_at(self, idx, P, t_perf, gain):
+        """Dice il numero del battito ("one", "two"…). Sui tempi veloci la parola è tagliata prima
+        del battito successivo, così le voci non si accavallano."""
+        x = self.voice.get(VOICE_WORDS[idx % len(VOICE_WORDS)]) if self.voice else None
+        if x is None or gain <= 0:
+            return
+        n = min(len(x), int(0.92 * P * OUT_SR))
+        x = x[:n].copy()
+        f = min(n, int(0.03 * OUT_SR))          # dissolvenza di 30 ms sul taglio
+        x[n - f:] *= np.linspace(1, 0, f, dtype=np.float32)
+        delay = max(0, int((t_perf - time.perf_counter() - self.latency) * OUT_SR))
+        with self.lock:
+            self.events.append([x * gain, delay, 0])
+
     def play_beat(self, idx, P, t, style, gain):
-        """idx = posizione nel conteggio (0 = "1"). Swing: ride "ding, ding-a ding", spazzola su 2 e 4."""
+        """idx = posizione nel conteggio (0 = "1"). Nello swing l'accento è sui pari (2, 4, 6, 8):
+        ride "ding, ding-a ding", spazzola e charleston sul 2 e sul 4, cassa leggera e uguale su tutti."""
+        back = idx % 2 == 1                      # 2, 4, 6, 8: il backbeat
+        if style in ("Voce", "Batteria + voce"):
+            self.say_at(idx, P, t, gain * (1.0 if back else 0.7))
+            if style == "Voce":
+                return
+            gain *= 0.6                          # la batteria resta sotto la voce
         if style == "Click":
-            self.play_at("click_hi" if idx == 0 else "click_lo", t, gain)
-        elif style == "Batteria swing":
-            back = idx % 2 == 1
-            self.play_at("kick", t, gain * (0.75 if idx == 0 else 0.45))
+            self.play_at("click_hi" if back else "click_lo", t, gain)
+        elif style in ("Batteria swing", "Batteria + voce"):
+            self.play_at("kick", t, gain * 0.45)
             self.play_at("ride", t, gain * 0.55)
             if back:
                 self.play_at("brush", t, gain * 0.8)
@@ -1059,9 +1120,14 @@ class App:
 
         row4 = ttk.Frame(ctl); row4.pack(fill="x", pady=3)
         ttk.Label(row4, text="Base").pack(side="left")
-        self.style = ttk.Combobox(row4, values=["Batteria swing", "Click", "Nessuna"], state="readonly", width=14)
-        self.style.current(0)
+        styles = ["Batteria swing", "Batteria + voce", "Voce", "Click", "Nessuna"]
+        self.style = ttk.Combobox(row4, values=styles, state="readonly", width=15)
+        self.style.current(styles.index(self.prefs.get("base", "Batteria swing"))
+                           if self.prefs.get("base") in styles else 0)
         self.style.pack(side="left", padx=6)
+        self.style.bind("<<ComboboxSelected>>", lambda e: self._save_style())
+        # la voce ("one, two…") la prepara la sintesi vocale di macOS, in sottofondo
+        threading.Thread(target=lambda: VOICE_CACHE.update(make_voice()), daemon=True).start()
         ttk.Label(row4, text="Volume").pack(side="left", padx=(8, 2))
         self.vol = tk.IntVar(value=60)
         ttk.Scale(row4, from_=0, to=100, variable=self.vol, length=130).pack(side="left")
@@ -1403,6 +1469,12 @@ class App:
         if d > m // 2:
             d -= m
         self.count += d
+
+    def _save_style(self):
+        self.prefs["base"] = self.style.get()
+        save_prefs(self.prefs)
+        if "oce" in self.style.get() and not VOICE_CACHE:
+            self.status.set("La voce si sta ancora preparando: parte tra qualche secondo.")
 
     def schedule(self, pos, m, t_show):
         """Prepara un battito: suono programmato al campione, numero mostrato a t_show."""
